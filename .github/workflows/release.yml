@@ -16,7 +16,7 @@ on:
     tags:
       # https://github.com/edrlab/thorium-reader/settings/rules
       - "v*" # excludes slash /
-
+  workflow_dispatch:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
