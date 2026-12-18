@@ -65,7 +65,7 @@ export function* createReaderWindow(publicationIdentifier: string, manifestUrl: 
             // enableRemoteModule: false,
             allowRunningInsecureContent: false,
             backgroundThrottling: false,
-            devTools: ENABLE_DEV_TOOLS, // this does not automatically open devtools, just enables them (see Electron API openDevTools())
+            devTools: true, // this does not automatically open devtools, just enables them (see Electron API openDevTools())
             nodeIntegration: true, // ==> disables sandbox https://www.electronjs.org/docs/latest/tutorial/sandbox
             sandbox: false,
             contextIsolation: false, // must be false because nodeIntegration, see https://github.com/electron/electron/issues/23506
@@ -229,7 +229,13 @@ export function* createReaderWindow(publicationIdentifier: string, manifestUrl: 
         //     store.dispatch(winActions.reader.openSucess.build(readerWindow, windowIdentifier, publicationIdentifier));
         // });
     }
-
+    if (!readerWindow.isDestroyed() && !readerWindow.webContents.isDestroyed()) {  
+        debug("opening dev tools (reader) before loadURL ...");  
+        readerWindow.webContents.openDevTools({ activate: true, mode: "detach" });  
+    }
+    readerWindow.webContents.on("did-attach-webview", (_event, wc) => {  
+        wc.openDevTools({ activate: true, mode: "detach" });  
+    });
     if (!readerWindow.isDestroyed() && !readerWindow.webContents.isDestroyed()) { // __TH__IS_DEV__
         yield* callTyped(async () => {
 
