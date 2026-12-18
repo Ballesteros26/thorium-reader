@@ -1,4 +1,5 @@
-import "reflect-metadata"; // 必須第一行
+import "reflect-metadata"; // 必須第一行  
+import { it } from "@jest/globals"; // 新增：與倉庫其他測試一致
 
 import * as fs from "node:fs";
 import * as path from "node:path";
