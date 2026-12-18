@@ -4,7 +4,7 @@
 // Use of this source code is governed by a BSD-style license
 // that can be found in the LICENSE file exposed on Github (readium) in the project repository.
 // ==LICENSE-END==
-
+import * as http from "node:http";  
 import { Readable } from "node:stream";
 import { ReadableStream } from "node:stream/web";
 
@@ -1741,7 +1741,50 @@ export function initSessions() {
         debug("app ready");
 
         initProtocols();
-
+        const STREAMER_HTTP_PORT = 3000; // 或读环境变量  
+          
+        const httpServer = http.createServer(async (nodeReq, nodeRes) => {  
+            // CORS 预检  
+            nodeRes.setHeader("Access-Control-Allow-Origin", "*");  
+            nodeRes.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");  
+            nodeRes.setHeader("Access-Control-Allow-Headers", "Range, Content-Type, Authorization");  
+            nodeRes.setHeader("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, Content-Type");  
+            if (nodeReq.method === "OPTIONS") {  
+                nodeRes.writeHead(204).end();  
+                return;  
+            }  
+          
+            try {  
+                // 关键：把 /pub/... 映射到 thoriumhttps://0.0.0.0/pub/...  
+                const url = `${URL_PROTOCOL_THORIUMHTTPS}://${URL_HOST_COMMON}${nodeReq.url}`;  
+                const headers = new Headers();  
+                for (const [k, v] of Object.entries(nodeReq.headers)) {  
+                    if (v) headers.set(k, Array.isArray(v) ? v.join(", ") : v);  
+                }  
+                const request = new Request(url, {  
+                    method: nodeReq.method,  
+                    headers,  
+                    // GET/HEAD 无 body；如需支持 POST 再 pipe nodeReq  
+                });  
+          
+                const resp = await streamProtocolHandler_NEW(request);  
+          
+                nodeRes.statusCode = resp.status;  
+                resp.headers.forEach((v, k) => nodeRes.setHeader(k, v));  
+          
+                if (!resp.body) {  
+                    nodeRes.end();  
+                    return;  
+                }  
+                Readable.fromWeb(resp.body as import("stream/web").ReadableStream).pipe(nodeRes);  
+            } catch (err) {  
+                debug(err);  
+                nodeRes.writeHead(500, { "Content-Type": "text/html" }).end("ERROR!");  
+            }  
+        });  
+        httpServer.listen(STREAMER_HTTP_PORT, "127.0.0.1", () => {  
+            debug(`streamer HTTP bridge listening on http://127.0.0.1:${STREAMER_HTTP_PORT}`);  
+        });
         initPermissions();
 
         if (session.defaultSession) {
