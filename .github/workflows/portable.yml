@@ -1,0 +1,60 @@
+name: Windows Build Manual  
+  
+on:  
+  workflow_dispatch:  
+  
+permissions:  
+  contents: read  
+  
+jobs:  
+  build-windows:  
+    runs-on: windows-2025  
+    timeout-minutes: 90  
+    steps:  
+      - name: Checkout  
+        uses: actions/checkout@v4  
+  
+      - name: Setup Node  
+        uses: actions/setup-node@v4  
+        with:  
+          node-version: "24"  
+  
+      - name: Install npm 12  
+        run: npm install --global npm@12  
+  
+      - name: Show versions  
+        run: |  
+          node --version  
+          npm --version  
+  
+      - name: NPM install  
+        run: npm ci --ignore-scripts --foreground-scripts --allow-git=root --cpu=x64  
+        shell: bash  
+  
+      - name: Electron binary install  
+        run: |  
+          cd node_modules/electron  
+          node install.js --cpu=x64  
+          cd ../..  
+        shell: bash  
+  
+      - name: Build app bundle  
+        run: npm run pre-package:win  
+  
+      - name: Electron builder portable  
+        run: npx electron-builder --win portable --x64 --publish never  
+        env:  
+          USE_HARD_LINKS: "false"  
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"  
+  
+      - name: Post package check  
+        run: npm run post-package:win  
+        continue-on-error: true  
+  
+      - name: Upload artifact  
+        uses: actions/upload-artifact@v4  
+        with:  
+          name: thorium-windows-x64-portable  
+          path: |  
+            release/*.exe  
+          if-no-files-found: error
