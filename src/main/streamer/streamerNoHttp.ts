@@ -811,7 +811,39 @@ const streamProtocolHandler = async (
             const checkSum = crypto.createHash("sha256");
             checkSum.update(jsonStr);
             const hash = checkSum.digest("hex");
+            const etag = createStrongETag(buffer);
+            
+            headers["ETag"] = etag;
+            headers["Cache-Control"] = "public, max-age=86400, must-revalidate";
+            
+            const match = getRequestHeader(req.headers, "If-None-Match");
+            if (ifNoneMatchMatches(match, etag)) {
+                delete headers["Content-Length"];
+                callback({
+                    headers,
+                    statusCode: 304,
+                } satisfies Electron.ProtocolResponse);
+                return;
+            }
+            
+            headers["Content-Length"] = String(buffer.byteLength);
+            
+            if (isHead) {
+                callback({
+                    headers,
+                    statusCode: 200,
+                } satisfies Electron.ProtocolResponse);
+                return;
+            }
+            
+            callback({
+                data: bufferToStream(buffer),
+                headers,
+                statusCode: 200,
+            } satisfies Electron.ProtocolResponse);
 
+
+            
             const match = req.headers["If-None-Match"];
             if (match === hash) {
                 debug("streamProtocolHandler smil cache");
@@ -1150,7 +1182,8 @@ const streamProtocolHandler = async (
         //         || link.Properties.Encrypted.Algorithm === "http://www.idpf.org/2008/embedding");
         debug("streamProtocolHandler isEncrypted", isEncrypted);
 
-        const headersRange = req.headers.Range || req.headers.range;
+        const headersRange = getRequestHeader(req.headers, "Range");
+        getRequestHeader(req.headers, "Range")
 
         const isPartialByteRangeRequest = ((req.headers && headersRange) ? true : false);
         debug("streamProtocolHandler isPartialByteRangeRequest", isPartialByteRangeRequest);
