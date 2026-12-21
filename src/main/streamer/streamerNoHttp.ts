@@ -41,7 +41,7 @@ import { PublicationParsePromise } from "@r2-shared-js/parser/publication-parser
 import { Transformers } from "@r2-shared-js/transform/transformer";
 import { TransformerHTML, TTransformFunction } from "@r2-shared-js/transform/transformer-html";
 import { parseRangeHeader } from "@r2-utils-js/_utils/http/RangeUtils";
-import { encodeURIComponent_RFC3986, isHTTP } from "@r2-utils-js/_utils/http/UrlUtils";
+import { encodeURIComponent_RFC3986 } from "@r2-utils-js/_utils/http/UrlUtils";
 import { bufferToStream } from "@r2-utils-js/_utils/stream/BufferUtils";
 import { IStreamAndLength, IZip } from "@r2-utils-js/_utils/zip/zip";
 
