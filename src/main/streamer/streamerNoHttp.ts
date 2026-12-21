@@ -17,7 +17,8 @@ import * as mime from "mime-types";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { TaJsonSerialize } from "@r2-lcp-js/serializable";
+import { TaJsonDeserialize, TaJsonSerialize } from "@r2-lcp-js/serializable";
+import { createReadiumPositionList } from "readium-desktop/common/readium/positions";
 import { parseDOM, serializeDOM } from "@r2-navigator-js/electron/common/dom";
 import { IEventPayload_R2_EVENT_READIUMCSS } from "@r2-navigator-js/electron/common/events";
 import { readiumCssTransformHtml } from "@r2-navigator-js/electron/common/readium-css-inject";
@@ -79,6 +80,23 @@ const URL_PARAM_SESSION_INFO = "r2_SESSION_INFO";
 // this ceiling value seems very arbitrary ... what would be a reasonable default value?
 // ... based on what metric, any particular HTTP server or client implementation?
 export const MAX_PREFETCH_LINKS = 10;
+
+const STREAMER_HTTP_HOST = "127.0.0.1";
+const STREAMER_HTTP_PORT = 54192;
+const STREAMER_HTTP_BASE_URL =
+    `http://${STREAMER_HTTP_HOST}:${STREAMER_HTTP_PORT}`;
+
+const POSITIONS_MEDIA_TYPE =
+    "application/vnd.readium.position-list+json";
+
+// Optional: comma-separated, e.g. https://your-thorium-web.example,http://localhost:3000.
+// When not configured the CORS helper below falls back to the current * behavior.
+const STREAMER_HTTP_ALLOWED_ORIGINS = new Set(
+    (process.env.THORIUM_WEB_ALLOWED_ORIGINS ?? "")
+        .split(",")
+        .map((origin) => origin.trim())
+        .filter(Boolean),
+);
 
 const scriptTextDrag = `
 <script type="text/javascript">
@@ -218,6 +236,151 @@ if (true) { // !_USE_HTTP_STREAMER) {
     );
 }
 
+function getRequestHeader(
+    headers: Record<string, unknown> | undefined,
+    name: string,
+): string | undefined {
+    const wanted = name.toLowerCase();
+    const entry = Object.entries(headers ?? {})
+        .find(([key]) => key.toLowerCase() === wanted);
+
+    const value = entry?.[1];
+    if (typeof value === "string") {
+        return value;
+    }
+    if (Array.isArray(value)) {
+        return value.map(String).join(", ");
+    }
+    return undefined;
+}
+
+function createStrongETag(body: Buffer): string {
+    const hash = crypto.createHash("sha256").update(body).digest("hex");
+    return `"${hash}"`;
+}
+
+function splitEntityTags(header: string): string[] {
+    const result: string[] = [];
+    let start = 0;
+    let inQuotes = false;
+
+    for (let i = 0; i < header.length; i++) {
+        if (header[i] === "\"") {
+            inQuotes = !inQuotes;
+        } else if (header[i] === "," && !inQuotes) {
+            result.push(header.slice(start, i).trim());
+            start = i + 1;
+        }
+    }
+
+    result.push(header.slice(start).trim());
+    return result.filter(Boolean);
+}
+
+function normalizeEntityTag(tag: string): string {
+    let value = tag.trim();
+
+    // GET/HEAD If-None-Match uses weak comparison; compat with unquoted hashes.
+    value = value.replace(/^W\//i, "").trim();
+
+    if (value.length >= 2 && value.startsWith("\"") && value.endsWith("\"")) {
+        value = value.slice(1, -1);
+    }
+
+    return value;
+}
+
+function ifNoneMatchMatches(
+    ifNoneMatch: string | undefined,
+    currentETag: string,
+): boolean {
+    if (!ifNoneMatch) {
+        return false;
+    }
+
+    const current = normalizeEntityTag(currentETag);
+    return splitEntityTags(ifNoneMatch).some((tag) =>
+        tag === "*" || normalizeEntityTag(tag) === current,
+    );
+}
+
+/**
+ * Deep-clone a publication for the manifest response.
+ * The original is a streamer cache object — do not AddLink or rewrite self on it.
+ */
+function clonePublicationForManifest(publication: R2Publication): R2Publication {
+    const json = JSON.parse(JSON.stringify(TaJsonSerialize(publication)));
+    return TaJsonDeserialize(json, R2Publication);
+}
+
+function upsertPublicationLink(
+    publication: R2Publication,
+    rel: string,
+    type: string,
+    href: string,
+    templated = false,
+): void {
+    const existing = publication.searchLinkByRel(rel);
+
+    if (existing) {
+        existing.Href = href;
+        existing.TypeLink = type;
+        return;
+    }
+
+    publication.AddLink(type, [rel], href, templated);
+}
+
+function applyStreamerHttpCors(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+): boolean {
+    const origin = req.headers.origin;
+    const allowlistEnabled = STREAMER_HTTP_ALLOWED_ORIGINS.size > 0;
+
+    if (
+        origin &&
+        allowlistEnabled &&
+        !STREAMER_HTTP_ALLOWED_ORIGINS.has(origin)
+    ) {
+        return false;
+    }
+
+    if (origin) {
+        res.setHeader(
+            "Access-Control-Allow-Origin",
+            allowlistEnabled ? origin : "*",
+        );
+
+        if (allowlistEnabled) {
+            res.setHeader("Vary", "Origin");
+        }
+    }
+
+    res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+    res.setHeader(
+        "Access-Control-Allow-Headers",
+        "Accept, Authorization, Cache-Control, Content-Type, " +
+        "If-Modified-Since, If-None-Match, If-Range, Range, X-Requested-With",
+    );
+    res.setHeader(
+        "Access-Control-Expose-Headers",
+        "Accept-Ranges, Cache-Control, Content-Length, Content-Range, " +
+        "Content-Type, ETag, Last-Modified, Link",
+    );
+    res.setHeader("Access-Control-Max-Age", "600");
+
+    const privateNetwork = req.headers["access-control-request-private-network"];
+    if (
+        typeof privateNetwork === "string" &&
+        privateNetwork.toLowerCase() === "true"
+    ) {
+        res.setHeader("Access-Control-Allow-Private-Network", "true");
+    }
+
+    return true;
+}
+
 function getPreFetchResources(publication: R2Publication): Link[] {
     const links: Link[] = [];
 
@@ -354,11 +517,12 @@ const streamProtocolHandler_NEW = async (
     req: GlobalRequest,
     fromWebView?: "webview" | "webviewPDF",
     url = req.url,
+    externalHttpBaseUrl?: string,
 ): Promise<GlobalResponse> => {
 
     const headers: Record<string, string> = {};
     for (const entry of req.headers.entries()) {
-        headers[entry[0]] = entry[1];
+        headers[entry[0].toLowerCase()] = entry[1];
     }
 
     return new Promise<GlobalResponse>((resolve, _reject) => {
@@ -407,6 +571,7 @@ const streamProtocolHandler_NEW = async (
             resolve(resp);
         },
         fromWebView,
+        externalHttpBaseUrl,
         ).then((_v) => { /* noop */ }).catch((err) => {
             debug(err);
             // reject(err);
@@ -461,6 +626,7 @@ const streamProtocolHandler = async (
     // callback: (stream: (NodeJS.ReadableStream) | (ProtocolResponse)) => void,
     callback: (res: ProtocolResponse) => void,
     fromWebView?: "webview" | "webviewPDF",
+    externalHttpBaseUrl?: string,
 ) => {
     _customUrlProtocolSchemeHandlerWasCalled = true;
 
@@ -552,13 +718,62 @@ const streamProtocolHandler = async (
 
     // headers["Content-Security-Policy"] = `default-src 'self' 'unsafe-inline' 'unsafe-eval' data: http: https: ${URL_PROTOCOL_THORIUMHTTPS}: ${READIUM2_ELECTRON_HTTP_PROTOCOL}:`;
 
-    if (!fromWebView) {
+    if (!fromWebView && !externalHttpBaseUrl) {
         // CORS everything!
         headers["Access-Control-Allow-Origin"] = "*";
         headers["Access-Control-Allow-Methods"] = "GET, HEAD, OPTIONS"; // POST, DELETE, PUT, PATCH
-        headers["Access-Control-Allow-Headers"] = "Content-Type, Content-Length, Accept-Ranges, Content-Range, Range, Link, Transfer-Encoding, X-Requested-With, Authorization, Accept, Origin, User-Agent, DNT, Cache-Control, Keep-Alive, If-Modified-Since";
-        headers["Access-Control-Expose-Headers"] = "Content-Type, Content-Length, Accept-Ranges, Content-Range, Range, Link, Transfer-Encoding, X-Requested-With, Authorization, Accept, Origin, User-Agent, DNT, Cache-Control, Keep-Alive, If-Modified-Since";
+        headers["Access-Control-Allow-Headers"] = "Accept, Authorization, Cache-Control, Content-Type, " +
+        "If-Modified-Since, If-None-Match, If-Range, Range, X-Requested-With";
+        headers["Access-Control-Expose-Headers"] =
+        "Accept-Ranges, Cache-Control, Content-Length, Content-Range, " +
+        "Content-Type, ETag, Last-Modified, Link";
     }
+
+    const respondJson = (
+        value: unknown,
+        contentType: string,
+        extraHeaders?: Record<string, string>,
+    ): void => {
+        const body = Buffer.from(
+            global.JSON.stringify(value, null, "  "),
+            "utf8",
+        );
+
+        headers["Content-Type"] = contentType;
+        headers["X-Content-Type-Options"] = "nosniff";
+        headers["Cache-Control"] = "private, no-cache, must-revalidate";
+        headers["ETag"] = createStrongETag(body);
+
+        if (extraHeaders) {
+            Object.assign(headers, extraHeaders);
+        }
+
+        const match = getRequestHeader(req.headers, "If-None-Match");
+        if (ifNoneMatchMatches(match, headers["ETag"])) {
+            delete headers["Content-Length"];
+            callback({
+                headers,
+                statusCode: 304,
+            } satisfies Electron.ProtocolResponse);
+            return;
+        }
+
+        headers["Content-Length"] = String(body.byteLength);
+
+        if (isHead) {
+            callback({
+                headers,
+                statusCode: 200,
+            } satisfies Electron.ProtocolResponse);
+            return;
+        }
+
+        callback({
+            data: bufferToStream(body),
+            headers,
+            statusCode: 200,
+        } satisfies Electron.ProtocolResponse);
+    };
 
     if (isCustomProfileZipAssets) {
         if (fromWebView) {
@@ -804,216 +1019,125 @@ const streamProtocolHandler = async (
             debug("streamProtocolHandler objToSerialize", objToSerialize);
 
             const jsonObj = TaJsonSerialize(objToSerialize);
-            // jsonObj = { "media-overlay": jsonObj };
 
-            const jsonStr = global.JSON.stringify(jsonObj, null, "  ");
+            respondJson(
+                jsonObj,
+                "application/vnd.syncnarr+json; charset=utf-8",
+            );
+            return;
+        }
 
-            const checkSum = crypto.createHash("sha256");
-            checkSum.update(jsonStr);
-            const hash = checkSum.digest("hex");
-            const etag = createStrongETag(buffer);
-            
-            headers["ETag"] = etag;
-            headers["Cache-Control"] = "public, max-age=86400, must-revalidate";
-            
-            const match = getRequestHeader(req.headers, "If-None-Match");
-            if (ifNoneMatchMatches(match, etag)) {
-                delete headers["Content-Length"];
-                callback({
-                    headers,
-                    statusCode: 304,
-                } satisfies Electron.ProtocolResponse);
-                return;
-            }
-            
-            headers["Content-Length"] = String(buffer.byteLength);
-            
-            if (isHead) {
-                callback({
-                    headers,
-                    statusCode: 200,
-                } satisfies Electron.ProtocolResponse);
-                return;
-            }
-            
-            callback({
-                data: bufferToStream(buffer),
-                headers,
-                statusCode: 200,
-            } satisfies Electron.ProtocolResponse);
+        if (pathInZip === "positions.json") {
+            const positionList = createReadiumPositionList(publication);
 
-
-            
-            const match = req.headers["If-None-Match"];
-            if (match === hash) {
-                debug("streamProtocolHandler smil cache");
-                const obj = {
-                    // NodeJS.ReadableStream
-                    // data: null,
-                    headers,
-                    statusCode: 304, // StatusNotModified,
-                } satisfies Electron.ProtocolResponse;
-                callback(obj);
-                return;
-            }
-
-            headers["Content-Type"] = "application/vnd.syncnarr+json; charset=utf-8";
-
-            headers.ETag = hash;
-            // headers["Cache-Control"] = "public,max-age=86400";
-
-            if (isHead) {
-                debug("streamProtocolHandler smil HEAD RESPONSE HEADERS: ", headers);
-
-                const obj = {
-                    // NodeJS.ReadableStream
-                    // data: null,
-                    headers,
-                    statusCode: 200,
-                } satisfies Electron.ProtocolResponse;
-                callback(obj);
-                return;
-            } else {
-                const buff = Buffer.from(jsonStr);
-                headers["Content-Length"] = buff.length.toString();
-
-                debug("streamProtocolHandler smil GET RESPONSE HEADERS: ", headers);
-
-                const obj = {
-                    // NodeJS.ReadableStream
-                    data: bufferToStream(buff),
-                    headers,
-                    statusCode: 200,
-                } satisfies Electron.ProtocolResponse;
-                callback(obj);
-                return;
-            }
+            respondJson(
+                positionList,
+                `${POSITIONS_MEDIA_TYPE}; charset=utf-8`,
+            );
+            return;
         }
 
         if (pathInZip === "manifest.json") {
+            // Only modify response copy, not the streamer cache publication.
+            const responsePublication = clonePublicationForManifest(publication);
 
-            const rootUrl = URL_PROTOCOL_THORIUMHTTPS + "://" + URL_HOST_COMMON + "/" + URL_PATH_PREFIX_PUB + "/" + encodeURIComponent_RFC3986(b64Path);
-            // const rootUrl = convertHttpUrlToCustomScheme(rootUrl_ + "/zz").replace(/\/zz$/, "");
-            const manifestURL = convertHttpUrlToCustomScheme(rootUrl + "/" + "manifest.json");
-            debug("manifest.json ROOT URL", rootUrl);
+            const publicationPath =
+                `/${URL_PATH_PREFIX_PUB}/` +
+                encodeURIComponent_RFC3986(b64Path);
 
+            const rootUrl = externalHttpBaseUrl
+                ? `${externalHttpBaseUrl.replace(/\/+$/, "")}${publicationPath}`
+                : `${URL_PROTOCOL_THORIUMHTTPS}://${URL_HOST_COMMON}${publicationPath}`;
+
+            /**
+             * Bridge requests return real HTTP URLs;
+             * native protocol/tunnel keep convertHttpUrlToCustomScheme behavior.
+             */
+            const absoluteURL = (href: string): string => {
+                if (
+                    /^[a-z][a-z0-9+.-]*:/i.test(href) ||
+                    href.startsWith("//")
+                ) {
+                    return href;
+                }
+
+                const relativeHref = href.replace(/^\/+/, "");
+                const resolved = new URL(
+                    relativeHref,
+                    `${rootUrl}/`,
+                ).toString();
+
+                return externalHttpBaseUrl
+                    ? resolved
+                    : convertHttpUrlToCustomScheme(resolved);
+            };
+
+            const manifestURL = absoluteURL("manifest.json");
+
+            const rdfType = responsePublication.Metadata?.RDFType;
             const contentType =
-                (publication.Metadata && publication.Metadata.RDFType &&
-                    /http[s]?:\/\/schema\.org\/Audiobook$/.test(publication.Metadata.RDFType)) ?
-                    "application/audiobook+json" : ((publication.Metadata && publication.Metadata.RDFType &&
-                        (/http[s]?:\/\/schema\.org\/ComicStory$/.test(publication.Metadata.RDFType) ||
-                            /http[s]?:\/\/schema\.org\/VisualNarrative$/.test(publication.Metadata.RDFType))) ? "application/divina+json" :
-                        "application/webpub+json");
+                rdfType && /http[s]?:\/\/schema\.org\/Audiobook$/.test(rdfType)
+                    ? "application/audiobook+json"
+                    : rdfType &&
+                        (
+                            /http[s]?:\/\/schema\.org\/ComicStory$/.test(rdfType) ||
+                            /http[s]?:\/\/schema\.org\/VisualNarrative$/.test(rdfType)
+                        )
+                        ? "application/divina+json"
+                        : "application/webpub+json";
 
-            const selfLink = publication.searchLinkByRel("self");
-            if (!selfLink) {
-                publication.AddLink(contentType, ["self"], manifestURL, undefined);
+            // Always set correct self regardless of cache state.
+            upsertPublicationLink(
+                responsePublication,
+                "self",
+                contentType,
+                manifestURL,
+            );
+
+            // positions href uses relative path as required.
+            upsertPublicationLink(
+                responsePublication,
+                "positions",
+                POSITIONS_MEDIA_TYPE,
+                "positions.json",
+            );
+
+            const hasMO = (responsePublication.Spine || []).some(
+                (link) => !!link.Properties?.MediaOverlay,
+            );
+
+            if (
+                hasMO &&
+                !responsePublication.searchLinkByRel("media-overlay")
+            ) {
+                const moURL =
+                    `${mediaOverlayURLPath}?${mediaOverlayURLParam}={path}`;
+
+                responsePublication.AddLink(
+                    "application/vnd.syncnarr+json",
+                    ["media-overlay"],
+                    moURL,
+                    true,
+                );
             }
 
-            function absoluteURL(href: string): string {
-                return convertHttpUrlToCustomScheme(rootUrl + "/" + href);
-            }
+            const prefetchLinks = getPreFetchResources(responsePublication)
+                .slice(0, MAX_PREFETCH_LINKS);
 
-            let hasMO = false;
-            if (publication.Spine) {
-                const linkk = publication.Spine.find((l) => {
-                    if (l.Properties && l.Properties.MediaOverlay) {
-                        return true;
-                    }
-                    return false;
-                });
-                if (linkk) {
-                    hasMO = true;
-                }
-            }
-            if (hasMO) {
-                const moLink = publication.searchLinkByRel("media-overlay");
-                if (!moLink) {
-                    const moURL = // rootUrl + "/" +
-                        mediaOverlayURLPath +
-                        "?" + mediaOverlayURLParam + "={path}";
-                    publication.AddLink("application/vnd.syncnarr+json", ["media-overlay"], moURL, true);
-                }
-            }
+            const linkHeader = prefetchLinks
+                .map((link) => `<${absoluteURL(link.Href)}>; rel="prefetch"`)
+                .join(", ");
 
-            let coverImage: string | undefined;
-            const coverLink = publication.GetCover();
-            if (coverLink) {
-                coverImage = coverLink.Href;
-                if (coverImage && !isHTTP(coverImage)) {
-                    coverImage = absoluteURL(coverImage);
-                }
-            }
+            const extraHeaders = linkHeader
+                ? { Link: linkHeader }
+                : undefined;
 
-            headers["Content-Type"] = `${contentType}; charset=utf-8`;
-
-            const publicationJsonObj = TaJsonSerialize(publication);
-
-            // absolutizeURLs(publicationJsonObj);
-
-            const publicationJsonStr = global.JSON.stringify(publicationJsonObj, null, "  ");
-
-            const checkSum = crypto.createHash("sha256");
-            checkSum.update(publicationJsonStr);
-            const hash = checkSum.digest("hex");
-
-            const match = req.headers["If-None-Match"];
-            if (match === hash) {
-                debug("streamProtocolHandler manifest.json cache");
-                const obj = {
-                    // NodeJS.ReadableStream
-                    // data: null,
-                    headers,
-                    statusCode: 304, // StatusNotModified,
-                } satisfies Electron.ProtocolResponse;
-                callback(obj);
-                return;
-            }
-
-            headers.ETag = hash;
-            // headers["Cache-Control"] = "public,max-age=86400";
-
-            const links = getPreFetchResources(publication);
-            if (links && links.length) {
-                let n = 0;
-                let prefetch = "";
-                for (const l of links) {
-                    n++;
-                    if (n > MAX_PREFETCH_LINKS) {
-                        break;
-                    }
-                    const href = absoluteURL(l.Href);
-                    prefetch += "<" + href + ">;" + "rel=prefetch,";
-                }
-                headers.Link = prefetch;
-            }
-
-            if (isHead) {
-                debug("streamProtocolHandler manifest HEAD RESPONSE HEADERS: ", headers);
-
-                const obj = {
-                    // NodeJS.ReadableStream
-                    // data: null,
-                    headers,
-                    statusCode: 200,
-                } satisfies Electron.ProtocolResponse;
-                callback(obj);
-                return;
-            } else {
-                const buff = Buffer.from(publicationJsonStr);
-                headers["Content-Length"] = buff.length.toString();
-
-                debug("streamProtocolHandler manifest GET RESPONSE HEADERS: ", headers);
-
-                const obj = {
-                    // NodeJS.ReadableStream
-                    data: bufferToStream(buff),
-                    headers,
-                    statusCode: 200,
-                } satisfies Electron.ProtocolResponse;
-                callback(obj);
-                return;
-            }
+            respondJson(
+                TaJsonSerialize(responsePublication),
+                `${contentType}; charset=utf-8`,
+                extraHeaders,
+            );
+            return;
         }
 
         const zipInternal = publication.findFromInternal("zip");
@@ -1183,7 +1307,6 @@ const streamProtocolHandler = async (
         debug("streamProtocolHandler isEncrypted", isEncrypted);
 
         const headersRange = getRequestHeader(req.headers, "Range");
-        getRequestHeader(req.headers, "Range")
 
         const isPartialByteRangeRequest = ((req.headers && headersRange) ? true : false);
         debug("streamProtocolHandler isPartialByteRangeRequest", isPartialByteRangeRequest);
@@ -1407,27 +1530,30 @@ const streamProtocolHandler = async (
             const mediaType = mime.lookup(p) || "stream/octet";
             headers["Content-Type"] = mediaType;
 
-            const checkSum = crypto.createHash("sha256");
-            checkSum.update(buffer);
-            const hash = checkSum.digest("hex");
+            const etag = createStrongETag(buffer);
 
-            const match = req.headers["If-None-Match"];
-            if (match === hash) {
-                debug("streamProtocolHandler cached: " + p);
-                const obj_: ProtocolResponse = {
-                    // NodeJS.ReadableStream
-                    // data: null,
+            headers["ETag"] = etag;
+            headers["Cache-Control"] = "public, max-age=86400, must-revalidate";
+
+            const match = getRequestHeader(req.headers, "If-None-Match");
+            if (ifNoneMatchMatches(match, etag)) {
+                delete headers["Content-Length"];
+                callback({
                     headers,
-                    statusCode: 304, // StatusNotModified,
-                };
-                callback(obj_);
+                    statusCode: 304,
+                } satisfies Electron.ProtocolResponse);
                 return;
             }
 
-            headers.ETag = hash;
-            // headers["Cache-Control"] = "public,max-age=86400";
+            headers["Content-Length"] = String(buffer.byteLength);
 
-            headers["Content-Length"] = buffer.length.toString();
+            if (isHead) {
+                callback({
+                    headers,
+                    statusCode: 200,
+                } satisfies Electron.ProtocolResponse);
+                return;
+            }
 
             debug("streamProtocolHandler MATHJAX / READIUMCSS RESPONSE HEADERS: ", headers);
             const obj = {
@@ -1774,52 +1900,95 @@ export function initSessions() {
         debug("app ready");
 
         initProtocols();
-        const STREAMER_HTTP_PORT = 54192;  
-          
-        const httpServer = http.createServer((nodeReq, nodeRes) => {  
-            // CORS：允许 thorium-web 跨源 fetch（含 Range 请求）  
-            nodeRes.setHeader("Access-Control-Allow-Origin", "*");  
-            nodeRes.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");  
-            nodeRes.setHeader("Access-Control-Allow-Headers", "Range, Content-Type, Authorization");  
-            nodeRes.setHeader("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, Content-Type");  
-            if (nodeReq.method === "OPTIONS") {  
-                nodeRes.writeHead(204);  
-                nodeRes.end();  
-                return;  
-            }  
-          
-            void (async () => {  
-                try {  
-                    const url = `${URL_PROTOCOL_THORIUMHTTPS}://${URL_HOST_COMMON}${nodeReq.url}`;  
-                    const headers = new Headers();  
-                    for (const [k, v] of Object.entries(nodeReq.headers)) {  
-                        if (v) headers.set(k, Array.isArray(v) ? v.join(", ") : v);  
-                    }  
-                    const request = new Request(url, {  
-                        method: nodeReq.method,  
-                        headers,  
-                    });  
-          
-                    const resp = await streamProtocolHandler_NEW(request as GlobalRequest);  
-          
-                    nodeRes.statusCode = resp.status;  
-                    resp.headers.forEach((v, k) => nodeRes.setHeader(k, v));  
-          
-                    if (!resp.body) {  
-                        nodeRes.end();  
-                        return;  
-                    }  
-                    Readable.fromWeb(resp.body as ReadableStream).pipe(nodeRes);  
-                } catch (err) {  
-                    debug(err);  
-                    nodeRes.writeHead(500, { "Content-Type": "text/html" });  
-                    nodeRes.end("ERROR!");  
-                }  
-            })();  
-        });  
-        httpServer.listen(STREAMER_HTTP_PORT, "127.0.0.1", () => {  
-            debug(`streamer HTTP bridge listening on http://127.0.0.1:${STREAMER_HTTP_PORT}`);  
+
+        const httpServer = http.createServer((nodeReq, nodeRes) => {
+            if (!applyStreamerHttpCors(nodeReq, nodeRes)) {
+                nodeRes.statusCode = 403;
+                nodeRes.end("Origin not allowed");
+                return;
+            }
+
+            if (nodeReq.method === "OPTIONS") {
+                nodeRes.statusCode = 204;
+                nodeRes.end();
+                return;
+            }
+
+            const method = (nodeReq.method || "GET").toUpperCase();
+            if (method !== "GET" && method !== "HEAD") {
+                nodeRes.setHeader("Allow", "GET, HEAD, OPTIONS");
+                nodeRes.statusCode = 405;
+                nodeRes.end("Method Not Allowed");
+                return;
+            }
+
+            const rawPath = nodeReq.url || "/";
+            // Prevent double-slash paths from being interpreted as another authority.
+            if (!rawPath.startsWith("/") || rawPath.startsWith("//")) {
+                nodeRes.statusCode = 400;
+                nodeRes.end("Invalid request target");
+                return;
+            }
+
+            void (async () => {
+                try {
+                    const internalUrl =
+                        `${URL_PROTOCOL_THORIUMHTTPS}://${URL_HOST_COMMON}${rawPath}`;
+
+                    const requestHeaders = new Headers();
+                    for (const [key, value] of Object.entries(nodeReq.headers)) {
+                        if (value !== undefined) {
+                            requestHeaders.set(
+                                key.toLowerCase(),
+                                Array.isArray(value) ? value.join(", ") : value,
+                            );
+                        }
+                    }
+
+                    const request = new Request(internalUrl, {
+                        method,
+                        headers: requestHeaders,
+                    });
+
+                    const resp = await streamProtocolHandler_NEW(
+                        request as GlobalRequest,
+                        undefined,
+                        internalUrl,
+                        STREAMER_HTTP_BASE_URL,
+                    );
+
+                    nodeRes.statusCode = resp.status;
+                    resp.headers.forEach((value, key) => {
+                        nodeRes.setHeader(key, value);
+                    });
+
+                    // Bridge CORS is handled at the HTTP layer; re-apply to ensure correct priority.
+                    applyStreamerHttpCors(nodeReq, nodeRes);
+
+                    if (!resp.body) {
+                        nodeRes.end();
+                        return;
+                    }
+
+                    Readable.fromWeb(resp.body as ReadableStream).pipe(nodeRes);
+                } catch (err) {
+                    debug(err);
+                    nodeRes.statusCode = 500;
+                    nodeRes.setHeader("Content-Type", "text/html");
+                    nodeRes.end("ERROR!");
+                }
+            })();
         });
+
+        httpServer.listen(
+            STREAMER_HTTP_PORT,
+            STREAMER_HTTP_HOST,
+            () => {
+                debug(
+                    `streamer HTTP bridge listening on ${STREAMER_HTTP_BASE_URL}`,
+                );
+            },
+        );
         initPermissions();
 
         if (session.defaultSession) {
